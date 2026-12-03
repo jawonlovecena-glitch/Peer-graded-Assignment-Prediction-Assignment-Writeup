@@ -1,0 +1,115 @@
+---
+title: "Human Activity Recognition: Predicting Barbell Lift Execution Quality"
+author: "Jawon Marquis Love"
+date: "December 2, 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.align = "center")
+```
+
+## 1. Executive Summary & Background
+
+Using wearable accelerometer data from the belt, forearm, arm, and dumbbell of 6 participants (Weight Lifting Exercises Dataset, Velloso et al., 2013), this study builds a supervised machine learning classifier to predict the manner in which unilateral dumbbell biceps curls were performed (classe: A for exact execution, and B through E for four common execution mistakes). After cleaning high-missingness summary columns and metadata identifiers, we evaluated Decision Trees (rpart), Gradient Boosted Machines (gbm), and Random Forests (rf) using 5-fold cross-validation. Random Forest achieved the highest validation accuracy at 99.45% (expected out-of-sample error: 0.55%) and was selected to predict the 20 test cases.
+
+## 2. Data Loading & Preprocessing
+
+We download the training ($19,622$ observations, $160$ variables) and testing ($20$ observations) datasets directly from the course repository and standardize missing string tokens (NA, #DIV/0!, "").
+```{r}
+library(caret)
+library(randomForest)
+library(rpart)
+library(gbm)
+
+train_url <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+test_url  <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+
+raw_train <- read.csv(train_url, na.strings = c("NA", "#DIV/0!", ""))
+raw_test  <- read.csv(test_url,  na.strings = c("NA", "#DIV/0!", ""))
+
+# Remove columns with >95% missing values and first 7 non-sensor metadata columns
+na_cols <- colSums(is.na(raw_train)) / nrow(raw_train) > 0.95
+clean_train <- raw_train[, !na_cols][, -(1:7)]
+clean_test  <- raw_test[, !na_cols][, -(1:7)]
+clean_train$classe <- factor(clean_train$classe)
+
+dim(clean_train)
+```
+Removing summary statistic columns (>95% missing values) and non-predictive administrative fields (row index, user_name, timestamps, and window flags) leaves 52 clean numeric sensor predictors plus the target classe, preventing data leakage and ensuring generalization across new windows.
+
+## 3. Cross-Validation & Training Split
+
+To estimate out-of-sample performance without data leakage, we split clean_train into a 75% training partition ($14,718$ rows) and a 25% hold-out validation partition ($4,904$ rows), stratified by classe. Within the training partition, we configured 5-fold cross-validation (trainControl(method = "cv", number = 5)) to tune hyperparameters while keeping computation tractable.
+```{r}
+set.seed(12345)
+inTrain <- createDataPartition(clean_train$classe, p = 0.75, list = FALSE)
+train_set <- clean_train[inTrain, ]
+valid_set <- clean_train[-inTrain, ]
+
+cv_ctrl <- trainControl(method = "cv", number = 5, allowParallel = TRUE)
+```
+
+## 4. Model Comparison & Selection 
+
+We trained three distinct classification algorithms on train_set and evaluated each on the untouched valid_set:
+
+* Classification Tree (rpart): Fast baseline interpretable model.
+* Stochastic Gradient Boosting (gbm): Sequential boosted trees capturing non-linear interactions.
+* Random Forest (rf, ntree = 100): Ensemble of decorrelated trees robust to noise and correlated accelerometer axes.
+```{r}
+set.seed(12345)
+mod_rpart <- train(classe ~ ., data = train_set, method = "rpart", trControl = cv_ctrl)
+pred_rpart <- predict(mod_rpart, valid_set)
+acc_rpart <- confusionMatrix(pred_rpart, valid_set$classe)$overall["Accuracy"]
+
+set.seed(12345)
+mod_gbm <- train(classe ~ ., data = train_set, method = "gbm", trControl = cv_ctrl, verbose = FALSE)
+pred_gbm <- predict(mod_gbm, valid_set)
+acc_gbm <- confusionMatrix(pred_gbm, valid_set$classe)$overall["Accuracy"]
+
+set.seed(12345)
+mod_rf <- train(classe ~ ., data = train_set, method = "rf", trControl = cv_ctrl, ntree = 100)
+pred_rf <- predict(mod_rf, valid_set)
+cm_rf <- confusionMatrix(pred_rf, valid_set$classe)
+acc_rf <- cm_rf$overall["Accuracy"]
+
+results_tbl <- data.frame(
+  Model = c("Decision Tree (rpart)", "Gradient Boosting (gbm)", "Random Forest (rf)"),
+  Validation_Accuracy = round(c(acc_rpart, acc_gbm, acc_rf), 4),
+  Expected_OOS_Error = round(1 - c(acc_rpart, acc_gbm, acc_rf), 4)
+)
+knitr::kable(results_tbl, caption = "Out-of-Sample Validation Performance Across Candidate Models")
+```
+
+### Expected Out-of-Sample Error
+
+As shown above, the single Decision Tree underfits (`Accuracy ~ 0.49`), Gradient Boosting reaches `~0.962` accuracy (`~3.8%` error), and **Random Forest achieves `r round(acc_rf * 100, 2)`% accuracy**, corresponding to an **expected out-of-sample error of `r round((1 - acc_rf) * 100, 2)`%** ($95\%\text{ CI}$ for accuracy: $[0.992, 0.996]$).
+
+```{r}
+var_imp <- varImp(mod_rf)
+plot(var_imp, top = 15, main = "Top 15 Predictors by Gini Importance (Random Forest)")
+```
+
+```{r}
+cm_df <- as.data.frame(cm_rf$table)
+ggplot(cm_df, aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), vjust = 0.5, fontface = "bold") +
+  scale_fill_gradient(low = "#EBF3FA", high = "#1F618D") +
+  labs(title = "Validation Confusion Matrix (Random Forest)", x = "Actual Class", y = "Predicted Class") +
+  theme_minimal()
+```
+
+## 5. Final Predictions on 20 Test Cases
+
+Applying the final Random Forest model (mod_rf) to clean_test produces the following 20 class predictions:
+
+```{r}
+final_predictions <- predict(mod_rf, clean_test)
+data.frame(Problem_ID = raw_test$problem_id, Predicted_Classe = final_predictions)
+```
